@@ -826,7 +826,8 @@ static int run(const char *source, const char *dest, struct result *r)
 {
 	size_t len;
 	uint8_t *data = read_file(source, &len);
-	uint32_t src, bi, tb, save, li;
+	uint32_t src, bi, tb = 0, save = 0, li, decr = 0, jmp = 0;
+	unsigned pf = 0;
 	int rc, layers = 0;
 	char name[128];
 
@@ -873,10 +874,16 @@ static int run(const char *source, const char *dest, struct result *r)
 		}
 		if (rc == 0) break;
 		layers++;
+		/* Kept here, not read again after the loop: the next pass clears the
+		 * buffer info before it looks for another layer, so with --all-layers
+		 * the block no longer describes this result once that look fails. */
 		tb = emu_r32(bi + XFDBI_TARGETBUFFER);
 		save = emu_r32(bi + XFDBI_TARGETBUFSAVELEN);
+		pf = emu_r16(bi + XFDBI_PACKERFLAGS);
+		decr = emu_r32(bi + XFDBI_DECRADDRESS);
+		jmp = emu_r32(bi + XFDBI_JMPADDRESS);
 		/* Absolute-address images are memory dumps, not files; stop there. */
-		if (!opt.all_layers || (emu_r16(bi + XFDBI_PACKERFLAGS) & XFDPFF_ADDR)) break;
+		if (!opt.all_layers || (pf & XFDPFF_ADDR)) break;
 		/* Peel the next layer: the result becomes the new source. */
 		free(data);
 		len = save;
@@ -909,12 +916,10 @@ static int run(const char *source, const char *dest, struct result *r)
 	}
 
 	r->status = "decrunched";
-	tb = emu_r32(bi + XFDBI_TARGETBUFFER);
-	save = emu_r32(bi + XFDBI_TARGETBUFSAVELEN);
-	if (emu_r16(bi + XFDBI_PACKERFLAGS) & XFDPFF_ADDR) {
+	if (pf & XFDPFF_ADDR) {
 		r->have_addr = 1;
-		r->load = emu_r32(bi + XFDBI_DECRADDRESS);
-		r->jump = emu_r32(bi + XFDBI_JMPADDRESS);
+		r->load = decr;
+		r->jump = jmp;
 	}
 	/* a decrunched program can be a linked one */
 	if (li && recog_linker(li, tb, save, name, sizeof(name))) {

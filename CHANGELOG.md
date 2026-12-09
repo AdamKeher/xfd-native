@@ -18,6 +18,8 @@
 - **macOS and Linux packages.** Releases now include a macOS universal
   binary and static Linux x86-64 and arm64 binaries next to the Windows
   package, with a `SHA256SUMS` file.
+- Fixed: `-a`/`--all-layers` wrote an empty DEST. The look for a further
+  layer cleared the buffer info the result was then read from.
 
 ## 0.4.0 (2026-11-21)
 

@@ -180,6 +180,18 @@ if [ $rc -eq 0 ] && [ ! -s "$TMP/err" ] && json_ok "$TMP/json" &&
 else
 	bad "--output-dir (rc=$rc): $(cat "$TMP/json" "$TMP/err")"
 fi
+# --all-layers once wrote an empty file: the look for a further layer cleared
+# the buffer info the result was then read from.
+mkdir "$TMP/alldir"
+"$BIN" -j -a -x "$TMP/noslaves" -o "$TMP/alldir" "$D/shrinkler" "$D/cranker.data" >"$TMP/json" 2>"$TMP/err"; rc=$?
+if [ $rc -eq 0 ] && json_ok "$TMP/json" &&
+	cmp -s "$TMP/alldir/shrinkler" "$D/shrinkler.expected" &&
+	cmp -s "$TMP/alldir/cranker.data" "$D/sample.asm" &&
+	! grep -q '"output": {[^}]*"size": 0' "$TMP/json"; then
+	ok "--all-layers writes the decrunched file"
+else
+	bad "--all-layers (rc=$rc): $(cat "$TMP/json" "$TMP/err")"
+fi
 "$BIN" -j -x "$TMP/noslaves" -o "$TMP/outdir" "$D/shrinkler" >"$TMP/json" 2>"$TMP/err"; rc=$?
 [ $rc -eq 20 ] && grep -q 'already exists' "$TMP/json" && ok "--output-dir keeps existing files" ||
 	bad "--output-dir over an existing file (rc=$rc): $(cat "$TMP/json")"
