@@ -1,32 +1,52 @@
 name: release
 
-# Push a tag like v0.1.0 to build the Windows package and attach it to a
-# draft GitHub release of that name. Review the draft, then publish it.
+# Push a tag like v0.5.0 to build the packages for Windows, macOS and Linux
+# and attach them, with their SHA256SUMS, to a draft GitHub release of that
+# name. Review the draft, then publish it.
+#
+# Run it by hand (Actions > release > Run workflow) to build and test the
+# packages without a release; they are kept as workflow artifacts.
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Check the tag matches the Makefile version
+        run: |
+          v=$(sed -n 's/^VERSION := //p' Makefile)
+          if [ -z "$v" ]; then echo "::error::no VERSION in the Makefile"; exit 1; fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the Makefile version $v"
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: version
     runs-on: windows-latest
     defaults:
       run:
         shell: msys2 {0}
+    env:
+      PKG: xfd-native-${{ needs.version.outputs.version }}-windows-x64
     steps:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           install: make diffutils zip mingw-w64-x86_64-gcc
-
-      - name: Check the tag matches the Makefile version
-        run: |
-          want="v$(sed -n 's/^VERSION := //p' Makefile)"
-          [ "$GITHUB_REF_NAME" = "$want" ] || { echo "tag $GITHUB_REF_NAME != $want"; exit 1; }
 
       - name: Build (static, no MinGW DLLs)
         run: make LDFLAGS=-static
@@ -36,26 +56,134 @@ jobs:
 
       - name: Package
         run: |
-          name="xfd-native-${GITHUB_REF_NAME#v}-windows-x64"
-          mkdir -p "$name/scripts" "$name/m68k/extra"
-          cp build/xfdnative.exe "$name/"
-          strip "$name/xfdnative.exe"
-          cp README.md THIRD_PARTY.md CHANGELOG.md "$name/"
-          cp LICENSE "$name/LICENSE.txt"
-          cp -r LICENSES "$name/"
-          cp scripts/fetch_slaves.py scripts/unlzx.py "$name/scripts/"
+          mkdir -p "$PKG/scripts" "$PKG/m68k/extra"
+          cp build/xfdnative.exe "$PKG/"
+          strip "$PKG/xfdnative.exe"
+          cp README.md THIRD_PARTY.md CHANGELOG.md "$PKG/"
+          cp LICENSE "$PKG/LICENSE.txt"
+          cp -r LICENSES "$PKG/"
+          cp scripts/fetch_slaves.py scripts/unlzx.py "$PKG/scripts/"
           # OBJT for fetch_slaves.py; all of them for copying to LIBS:xfd
-          cp m68k/extra/* "$name/m68k/extra/"
-          "$name/xfdnative.exe" --version
-          zip -r -9 "$name.zip" "$name"
-          sha256sum "$name.zip" > "$name.zip.sha256"
-          echo "PKG=$name" >> "$GITHUB_ENV"
+          cp m68k/extra/* "$PKG/m68k/extra/"
+          "$PKG/xfdnative.exe" --version
+          zip -r -9 "$PKG.zip" "$PKG"
 
-      - name: Create draft release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows-x64
+          path: ${{ env.PKG }}.zip
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      PKG: xfd-native-${{ needs.version.outputs.version }}-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (static)
+        run: make -j4 LDFLAGS=-static
+
+      - name: Test
+        run: make check
+
+      - name: Package
         run: |
-          gh release create $env:GITHUB_REF_NAME "$env:PKG.zip" "$env:PKG.zip.sha256" `
-            --draft --title "xfd-native $($env:GITHUB_REF_NAME.Substring(1))" `
-            --notes "Draft: notes to follow."
+          strip build/xfdnative
+          file build/xfdnative
+          build/xfdnative --version
+          mkdir -p "$PKG/scripts" "$PKG/m68k/extra"
+          cp build/xfdnative README.md THIRD_PARTY.md CHANGELOG.md LICENSE "$PKG/"
+          cp -r LICENSES "$PKG/"
+          cp scripts/fetch_slaves.py scripts/unlzx.py "$PKG/scripts/"
+          cp m68k/extra/* "$PKG/m68k/extra/"
+          tar -czf "$PKG.tar.gz" "$PKG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-${{ matrix.arch }}
+          path: ${{ env.PKG }}.tar.gz
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    env:
+      PKG: xfd-native-${{ needs.version.outputs.version }}-macos-universal
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      # The build-time tools (m68kmake, bin2c, embed) are built without
+      # CFLAGS, so they are native and run on the build machine.
+      - name: Build arm64 and test
+        run: |
+          make -j4 BUILD=build/arm64 CFLAGS="-O2 -arch arm64" CXXFLAGS="-O2 -arch arm64" LDFLAGS="-arch arm64"
+          make check BUILD=build/arm64
+
+      - name: Build x86_64
+        run: make -j4 BUILD=build/x86_64 CFLAGS="-O2 -arch x86_64" CXXFLAGS="-O2 -arch x86_64" LDFLAGS="-arch x86_64"
+
+      - name: Universal binary
+        run: |
+          lipo -create build/arm64/xfdnative build/x86_64/xfdnative -output build/xfdnative
+          strip build/xfdnative
+          codesign --force --sign - build/xfdnative
+          lipo -info build/xfdnative
+          build/xfdnative --version
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 build/xfdnative --identify tests/data/shrinkler | grep -q '^Crunched: "Shrinkler"'
+          else
+            echo "no Rosetta on this runner: x86_64 slice not run"
+          fi
+
+      - name: Package
+        run: |
+          mkdir -p "$PKG/scripts" "$PKG/m68k/extra"
+          cp build/xfdnative README.md THIRD_PARTY.md CHANGELOG.md LICENSE "$PKG/"
+          cp -r LICENSES "$PKG/"
+          cp scripts/fetch_slaves.py scripts/unlzx.py "$PKG/scripts/"
+          cp m68k/extra/* "$PKG/m68k/extra/"
+          tar -czf "$PKG.tar.gz" "$PKG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos-universal
+          path: ${{ env.PKG }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [version, windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create draft release
+        run: |
+          gh release create "$TAG" --verify-tag --draft \
+            --title "xfd-native $VERSION" --notes "Draft: notes to follow." dist/*

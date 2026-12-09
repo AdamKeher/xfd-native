@@ -139,7 +139,62 @@ done
 grep -q "^Not crunched" "$TMP/log" && ok "--noextern leaves out the built-in extra slaves" ||
 	bad "--noextern with built-in slaves: $(cat "$TMP/log")"
 
-# 9. optional corpus
+# 9. several files in one call: --identify and --output-dir, and the --json
+#    report (schema 1) for every mode. Python, when there is one, also checks
+#    that each report parses.
+PY=
+for p in python3 python; do
+	# a working interpreter, not Windows' app-store stub of the same name
+	if "$p" -c 'import json' >/dev/null 2>&1; then PY=$p; break; fi
+done
+json_ok() {
+	[ -z "$PY" ] && return 0
+	"$PY" -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$1" 2>/dev/null
+}
+"$BIN" -x "$TMP/noslaves" -i "$D/shrinkler" "$D/sample" "$D/cranker.data" >"$TMP/log" 2>&1; rc=$?
+if [ $rc -eq 0 ] && [ "$(grep -c '^Reading' "$TMP/log")" -eq 3 ] &&
+	grep -q '^Crunched: "Shrinkler" (executable)' "$TMP/log" &&
+	grep -q '^Crunched: "Cranker Data" (data)' "$TMP/log"; then
+	ok "--identify takes several files"
+else
+	bad "--identify with several files (rc=$rc): $(cat "$TMP/log")"
+fi
+"$BIN" -j -x "$TMP/noslaves" -i "$D/shrinkler" "$D/sample" "$TMP/does-not-exist" >"$TMP/json" 2>"$TMP/err"; rc=$?
+if [ $rc -eq 20 ] && [ ! -s "$TMP/err" ] && json_ok "$TMP/json" &&
+	grep -q '"schema": 1' "$TMP/json" && grep -q '"mode": "identify"' "$TMP/json" &&
+	grep -q '"status": "crunched", "packer": "Shrinkler", "type": "executable"' "$TMP/json" &&
+	grep -q '"status": "not_crunched", "packer": null' "$TMP/json" &&
+	grep -q '"size": null, "status": "error"' "$TMP/json"; then
+	ok "--json --identify"
+else
+	bad "--json --identify (rc=$rc): $(cat "$TMP/json" "$TMP/err")"
+fi
+mkdir "$TMP/outdir"
+"$BIN" -j -x "$TMP/noslaves" -o "$TMP/outdir" "$D/shrinkler" "$D/cranker.data" "$D/sample" >"$TMP/json" 2>"$TMP/err"; rc=$?
+if [ $rc -eq 0 ] && [ ! -s "$TMP/err" ] && json_ok "$TMP/json" &&
+	cmp -s "$TMP/outdir/shrinkler" "$D/shrinkler.expected" &&
+	cmp -s "$TMP/outdir/cranker.data" "$D/sample.asm" && [ ! -e "$TMP/outdir/sample" ] &&
+	grep -q '"mode": "decrunch"' "$TMP/json" &&
+	grep -q '"status": "decrunched", "packer": "Cranker Data", "type": "data"' "$TMP/json"; then
+	ok "--output-dir decrunches several files"
+else
+	bad "--output-dir (rc=$rc): $(cat "$TMP/json" "$TMP/err")"
+fi
+"$BIN" -j -x "$TMP/noslaves" -o "$TMP/outdir" "$D/shrinkler" >"$TMP/json" 2>"$TMP/err"; rc=$?
+[ $rc -eq 20 ] && grep -q 'already exists' "$TMP/json" && ok "--output-dir keeps existing files" ||
+	bad "--output-dir over an existing file (rc=$rc): $(cat "$TMP/json")"
+"$BIN" -j -n -u "$TMP/linked" >"$TMP/json" 2>"$TMP/err"; rc=$?
+if [ $rc -eq 0 ] && json_ok "$TMP/json" && grep -q '"mode": "unlink"' "$TMP/json" &&
+	grep -q '"status": "unlinked", "linker": "4EF9 Linker", "parts": \[{"size": 68, "path": null}' "$TMP/json"; then
+	ok "--json --unlink"
+else
+	bad "--json --unlink (rc=$rc): $(cat "$TMP/json" "$TMP/err")"
+fi
+"$BIN" -j -n -l >"$TMP/json" 2>"$TMP/err"; rc=$?
+[ $rc -eq 0 ] && json_ok "$TMP/json" && grep -q '"count": 139' "$TMP/json" &&
+	ok "--json --list" || bad "--json --list (rc=$rc): $(head -c 400 "$TMP/json")"
+
+# 10. optional corpus
 if [ -n "${XFD_TEST_CORPUS:-}" ] && [ -d "$XFD_TEST_CORPUS" ]; then
 	for f in "$XFD_TEST_CORPUS"/*; do
 		case "$f" in *.expected) continue ;; esac
