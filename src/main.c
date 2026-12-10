@@ -7,13 +7,16 @@
  * write_file()), whose header data was taken from the original
  * xfdDecrunch 1.9 (09.09.1999). --unlink follows src/utils/xfdUnlink.c, with
  * the messages of the original 68k xfdUnlink 1.01. The argument handling,
- * test mode, --all-layers, --identify, --list and the emulator setup are new.
+ * test mode, --all-layers, --identify, --list, --output-dir, --json and the
+ * emulator setup are new.
  *
  * Copyright (C) 1994-1999 Georg Hörmann, Dirk Stöcker (xfdDecrunch)
  * Copyright (C) 2014 Fredrik Wikström (OS4 xfdDecrunch rewrite)
  * Copyright (C) 2026 the xfd-native authors
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
+#include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +29,10 @@
 #ifndef XFDN_VERSION
 #define XFDN_VERSION "dev" /* set by the Makefile */
 #endif
+
+/* The layout of the --json report. Raised only when a field changes meaning
+ * or disappears; new fields keep the number. */
+#define XFDN_JSON_SCHEMA 1
 
 #define RC_OK    0  /* decrunched, or not crunched */
 #define RC_ERROR 10 /* recognised but decrunching failed */
@@ -46,9 +53,12 @@ extern const size_t xfd_embedded_slaves_count;
 /* ---- options ------------------------------------------------------------------ */
 
 static struct {
-	const char *source, *dest, *dest2, *slaves, *password;
+	const char **sources;
+	int nsources;
+	const char *dest, *dest2, *slaves, *password, *outdir;
 	unsigned long key;
-	int have_key, force, linkpro, linksimple, copyall, noextern, list, all_layers, identify, unlink;
+	int have_key, force, linkpro, linksimple, copyall, noextern, list, all_layers, identify, unlink,
+		json;
 	unsigned long long max_cycles;
 	double timeout;
 } opt;
@@ -57,6 +67,8 @@ static void usage(FILE *out)
 {
 	fputs(
 		"Usage: xfdnative [options] SOURCE [DEST]\n"
+		"       xfdnative --output-dir DIR [options] SOURCE...\n"
+		"       xfdnative --identify [options] SOURCE...\n"
 		"       xfdnative --unlink [options] SOURCE [DEST1 DEST2]\n"
 		"Decrunch an Amiga file packed with any cruncher known to xfdmaster, or split\n"
 		"an executable that a linker joined from two programs.\n"
@@ -74,6 +86,7 @@ static void usage(FILE *out)
 		"                       the built-in XPK, Shrinkler, Cranker, L-Packer\n"
 		"                       and Imploder (hitchhikr) ones\n"
 		"  -a, --all-layers     keep decrunching while the result is crunched again\n"
+		"  -o, --output-dir DIR decrunch every SOURCE into DIR, under its own name\n"
 		"  -x, --slaves DIR     load external slaves (LIBS:xfd) from DIR\n"
 		"                       default: $XFD_SLAVES, else 'slaves' next to the program\n"
 		"                       or in its parent directory\n"
@@ -81,13 +94,15 @@ static void usage(FILE *out)
 		"      --key N          16/32-bit key for protected files (decimal or $hex)\n"
 		"  -i, --identify       only name the packer (and any linker), change nothing\n"
 		"  -l, --list           list all slaves and exit\n"
+		"  -j, --json           print a JSON report on stdout instead of the text\n"
 		"      --max-cycles N   68k cycle budget per file (default 4000000000)\n"
 		"      --timeout SECS   wall-clock budget per file (default 120)\n"
 		"  -t, --trace          log emulator and library calls to stderr\n"
 		"  -V, --version        show version and exit\n"
 		"\n"
 		"Exit codes: 0 done (or nothing to do: not crunched / not linked),\n"
-		"            10 decrunching or unlinking failed, 20 error.\n",
+		"            10 decrunching or unlinking failed, 20 error.\n"
+		"With several SOURCE files the exit code is the worst of them.\n",
 		out);
 }
 
@@ -110,6 +125,12 @@ static int parse_key(const char *s, unsigned long *out)
 
 static int parse_args(int argc, char **argv)
 {
+	/* positional arguments, sorted out at the end once every option is known */
+	static const char *pos_storage[1];
+	const char **pos = malloc(sizeof(*pos) * (size_t)(argc > 0 ? argc : 1));
+	int npos = 0;
+	if (!pos) pos = pos_storage;
+
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i];
 #define NEXT_ARG() (i + 1 < argc ? argv[++i] : (fprintf(stderr, "%s needs a value\n", a), (char *)NULL))
@@ -122,9 +143,12 @@ static int parse_args(int argc, char **argv)
 		else if (!strcmp(a, "-l") || !strcmp(a, "--list")) opt.list = 1;
 		else if (!strcmp(a, "-i") || !strcmp(a, "--identify")) opt.identify = 1;
 		else if (!strcmp(a, "-u") || !strcmp(a, "--unlink")) opt.unlink = 1;
+		else if (!strcmp(a, "-j") || !strcmp(a, "--json")) opt.json = 1;
 		else if (!strcmp(a, "-t") || !strcmp(a, "--trace")) emu_set_trace(1);
 		else if (!strcmp(a, "-x") || !strcmp(a, "--slaves")) {
 			if (!(opt.slaves = NEXT_ARG())) return 0;
+		} else if (!strcmp(a, "-o") || !strcmp(a, "--output-dir")) {
+			if (!(opt.outdir = NEXT_ARG())) return 0;
 		} else if (!strcmp(a, "--password")) {
 			if (!(opt.password = NEXT_ARG())) return 0;
 		} else if (!strcmp(a, "--key")) {
@@ -151,11 +175,10 @@ static int parse_args(int argc, char **argv)
 		} else if (a[0] == '-' && a[1] != '\0') {
 			fprintf(stderr, "Unknown option %s\n", a);
 			return 0;
-		} else if (!opt.source) opt.source = a;
-		else if (!opt.dest) opt.dest = a;
-		else if (!opt.dest2) opt.dest2 = a;
-		else {
-			fprintf(stderr, "Unexpected argument %s\n", a);
+		} else if (pos != pos_storage) {
+			pos[npos++] = a;
+		} else {
+			fputs("Out of memory\n", stderr);
 			return 0;
 		}
 #undef NEXT_ARG
@@ -164,12 +187,239 @@ static int parse_args(int argc, char **argv)
 		fputs("You cannot link several headers.\n", stderr);
 		return 0;
 	}
+	if (opt.list) return 1;
+	if (npos == 0) return 0;
+
+	if (opt.identify || opt.outdir) {
+		/* every positional argument is a SOURCE */
+		if (opt.unlink) {
+			fputs(opt.outdir ? "--output-dir is not used with --unlink\n"
+			                 : "--identify is not used with --unlink\n", stderr);
+			return 0;
+		}
+		opt.sources = pos;
+		opt.nsources = npos;
+		return 1;
+	}
+
+	opt.sources = pos;
+	opt.nsources = 1;
+	if (npos > 1) opt.dest = pos[1];
+	if (npos > 2) opt.dest2 = pos[2];
+	if (npos > 3) {
+		fprintf(stderr, "Unexpected argument %s\n", pos[3]);
+		return 0;
+	}
 	if (opt.unlink ? (opt.dest && !opt.dest2) : opt.dest2 != NULL) {
 		fputs(opt.unlink ? "--unlink needs both DEST1 and DEST2 (or neither)\n"
 		                 : "Too many arguments (DEST2 is only used with --unlink)\n", stderr);
 		return 0;
 	}
-	return opt.list || opt.source;
+	return 1;
+}
+
+/* ---- per-file results ---------------------------------------------------------------- */
+
+#define MAX_LAYERS 32
+
+/* What happened to one SOURCE: printed as one entry of the --json report. */
+struct result {
+	const char *path;
+	int have_size;
+	unsigned long size;
+	const char *status;
+	/* decrunching: the outermost packer first */
+	int nlayers;
+	struct {
+		char packer[128];
+		unsigned flags;
+		unsigned long size;
+	} layer[MAX_LAYERS];
+	char linker[128];
+	int have_output;
+	char out_path[1024];
+	int out_written;
+	unsigned long out_size;
+	const char *header;
+	int have_addr;
+	unsigned long load, jump;
+	/* unlinking */
+	int have_parts;
+	unsigned long part_size[2];
+	const char *part_path[2];
+	char error[512];
+};
+
+/* Text for the classic output: nothing at all in --json mode. */
+static void say(const char *fmt, ...)
+{
+	va_list ap;
+	if (opt.json) return;
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+}
+
+/* An error: kept for the JSON report, and printed (with a newline) in text
+ * mode to stderr or, for the messages xfdDecrunch printed there, stdout. */
+static void note_error(struct result *r, int to_stderr, const char *fmt, ...)
+{
+	va_list ap;
+	char msg[512];
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+	if (r && !r->error[0]) snprintf(r->error, sizeof(r->error), "%s", msg);
+	if (!opt.json) {
+		FILE *o = to_stderr ? stderr : stdout;
+		fputs(msg, o);
+		fputc('\n', o);
+	}
+}
+
+/* ---- JSON ------------------------------------------------------------------------------- */
+
+static int valid_utf8(const unsigned char *s)
+{
+	while (*s) {
+		int n = *s < 0x80 ? 0 : (*s & 0xe0) == 0xc0 ? 1 : (*s & 0xf0) == 0xe0 ? 2 :
+		        (*s & 0xf8) == 0xf0 ? 3 : -1;
+		if (n < 0) return 0;
+		s++;
+		while (n--) {
+			if ((*s & 0xc0) != 0x80) return 0;
+			s++;
+		}
+	}
+	return 1;
+}
+
+/* A JSON string. Amiga text (packer and linker names) is ISO-8859-1; a host
+ * path that is not valid UTF-8 is treated the same way, so the report is
+ * always valid UTF-8. */
+static void json_str(const char *s, int amiga_text)
+{
+	const unsigned char *p = (const unsigned char *)s;
+	int latin1;
+	if (!s) {
+		fputs("null", stdout);
+		return;
+	}
+	latin1 = amiga_text || !valid_utf8(p);
+	putchar('"');
+	for (; *p; p++) {
+		if (*p == '"' || *p == '\\') {
+			putchar('\\');
+			putchar(*p);
+		} else if (*p < 0x20) {
+			printf("\\u%04x", *p);
+		} else if (*p >= 0x80 && latin1) {
+			putchar(0xc0 | (*p >> 6));
+			putchar(0x80 | (*p & 0x3f));
+		} else {
+			putchar(*p);
+		}
+	}
+	putchar('"');
+}
+
+static const char *type_name(unsigned pf)
+{
+	return (pf & XFDPFF_DATA) ? "data" : (pf & XFDPFF_ADDR) ? "address" : "executable";
+}
+
+static const char *protection_name(unsigned pf)
+{
+	return (pf & XFDPFF_PASSWORD) ? "password" : (pf & XFDPFF_KEY16) ? "key16" :
+	       (pf & XFDPFF_KEY32) ? "key32" : NULL;
+}
+
+static void json_begin(const char *mode)
+{
+	printf("{\n  \"program\": \"xfdnative\",\n  \"version\": \"%s\",\n  \"schema\": %d,\n"
+	       "  \"mode\": \"%s\",\n", XFDN_VERSION, XFDN_JSON_SCHEMA, mode);
+}
+
+/* The end of a report whose body was the "files" list. */
+static void json_end_files(int nfiles, const char *error)
+{
+	fputs(nfiles ? "\n  ],\n  \"error\": " : "],\n  \"error\": ", stdout);
+	json_str(error, 0);
+	fputs("\n}\n", stdout);
+}
+
+/* A whole report for an error that stopped everything before any file. */
+static void json_fatal(const char *mode, const char *error)
+{
+	json_begin(mode);
+	fputs("  \"files\": [", stdout);
+	json_end_files(0, error);
+}
+
+static void json_name_or_null(const char *s)
+{
+	json_str(s && s[0] ? s : NULL, 1);
+}
+
+static void json_entry(const struct result *r, int first)
+{
+	const unsigned pf = r->nlayers ? r->layer[0].flags : 0;
+
+	fputs(first ? "\n    {\"path\": " : ",\n    {\"path\": ", stdout);
+	json_str(r->path, 0);
+	if (r->have_size) printf(", \"size\": %lu", r->size);
+	else fputs(", \"size\": null", stdout);
+	printf(", \"status\": \"%s\"", r->status);
+
+	if (opt.unlink) {
+		fputs(", \"linker\": ", stdout);
+		json_name_or_null(r->linker);
+		fputs(", \"parts\": [", stdout);
+		for (int i = 0; r->have_parts && i < 2; i++) {
+			printf("%s{\"size\": %lu, \"path\": ", i ? ", " : "", r->part_size[i]);
+			json_str(r->part_path[i], 0);
+			putchar('}');
+		}
+		putchar(']');
+	} else {
+		fputs(", \"packer\": ", stdout);
+		json_name_or_null(r->nlayers ? r->layer[0].packer : NULL);
+		fputs(", \"type\": ", stdout);
+		json_str(r->nlayers ? type_name(pf) : NULL, 0);
+		fputs(", \"protection\": ", stdout);
+		json_str(r->nlayers ? protection_name(pf) : NULL, 0);
+		fputs(", \"layers\": [", stdout);
+		for (int i = 0; i < r->nlayers; i++) {
+			const char *prot = protection_name(r->layer[i].flags);
+			fputs(i ? ", {\"packer\": " : "{\"packer\": ", stdout);
+			json_str(r->layer[i].packer, 1);
+			printf(", \"type\": \"%s\", \"protection\": ", type_name(r->layer[i].flags));
+			json_str(prot, 0);
+			fputs(", \"size\": ", stdout);
+			/* identify does not decrunch, so it knows no size */
+			if (opt.identify) fputs("null", stdout);
+			else printf("%lu", r->layer[i].size);
+			putchar('}');
+		}
+		fputs("], \"linker\": ", stdout);
+		json_name_or_null(r->linker);
+		fputs(", \"output\": ", stdout);
+		if (r->have_output) {
+			fputs("{\"path\": ", stdout);
+			json_str(r->out_written ? r->out_path : NULL, 0);
+			printf(", \"size\": %lu, \"header\": ", r->out_size);
+			json_str(r->header, 0);
+			putchar('}');
+		} else {
+			fputs("null", stdout);
+		}
+		fputs(", \"address\": ", stdout);
+		if (r->have_addr) printf("{\"load\": %lu, \"jump\": %lu}", r->load, r->jump);
+		else fputs("null", stdout);
+	}
+	fputs(", \"error\": ", stdout);
+	json_str(r->error[0] ? r->error : NULL, 0);
+	putchar('}');
 }
 
 /* ---- files ---------------------------------------------------------------------- */
@@ -214,6 +464,14 @@ static char *dirname_of(const char *path)
 	else d[0] = '.';
 	d[n] = '\0';
 	return d;
+}
+
+static const char *basename_of(const char *path)
+{
+	const char *slash = strrchr(path, '/');
+	const char *bslash = strrchr(path, '\\');
+	if (bslash && (!slash || bslash > slash)) slash = bslash;
+	return slash ? slash + 1 : path;
 }
 
 /* ---- loader headers (LINKSIMPLE / LINKPRO) --------------------------------------- */
@@ -278,28 +536,33 @@ static void init_link_data(void)
 static int write_all(FILE *f, const void *p, size_t n) { return n == 0 || fwrite(p, 1, n, f) == n; }
 
 /* Open an output file, honouring --force (the original commands ask). */
-static FILE *open_output(const char *fn)
+static FILE *open_output(const char *fn, struct result *r)
 {
 	FILE *f;
 	if (!opt.force && file_exists(fn)) {
-		fprintf(stderr, "%s already exists (use --force to overwrite)\n", fn);
+		note_error(r, 1, "%s already exists (use --force to overwrite)", fn);
 		return NULL;
 	}
 	f = fopen(fn, "wb");
-	if (!f) perror(fn);
+	if (!f) note_error(r, 1, "%s: %s", fn, strerror(errno));
 	return f;
 }
 
 /* Port of write_file(): the output-format decisions for absolute-address
  * images live here. `data` is the decrunched image. */
-static int write_output(const char *fn, const uint8_t *data, uint32_t len, uint32_t bi)
+static int write_output(const char *fn, const uint8_t *data, uint32_t len, uint32_t bi,
+                        struct result *r)
 {
 	uint32_t pflags = emu_r16(bi + XFDBI_PACKERFLAGS);
 	FILE *f;
 	int ok = 0;
+	long written;
 
-	printf("Writing \"%s\" (%lu bytes)...\n", fn, (unsigned long)len);
-	if (!(f = open_output(fn))) return 0;
+	say("Writing \"%s\" (%lu bytes)...\n", fn, (unsigned long)len);
+	r->have_output = 1;
+	r->out_size = len;
+	snprintf(r->out_path, sizeof(r->out_path), "%s", fn);
+	if (!(f = open_output(fn, r))) return 0;
 
 	if (pflags & XFDPFF_ADDR) {
 		uint32_t decr = emu_r32(bi + XFDBI_DECRADDRESS);
@@ -310,7 +573,7 @@ static int write_output(const char *fn, const uint8_t *data, uint32_t len, uint3
 		             xfd_test_hunk_structure_flags(tb, len, 0) == XFDERR_OK;
 
 		if (is_exe) {
-			puts("File seems to be executable...");
+			say("File seems to be executable...\n");
 			ok = write_all(f, data, len);
 		} else if (opt.linksimple) {
 			uint32_t d = SIMPLE_HEADER, longs, l32;
@@ -318,7 +581,8 @@ static int write_output(const char *fn, const uint8_t *data, uint32_t len, uint3
 			static const uint8_t zero[4] = {0, 0, 0, 0};
 			uint32_t padded = (len + 3u) & ~3u;
 
-			puts("Linking simple executable header...");
+			say("Linking simple executable header...\n");
+			r->header = "simple";
 			offset = (int16_t)ld_r16(d);
 			d += 2;
 			ld_w32(d + (uint32_t)(offset - 2), decr);
@@ -343,7 +607,8 @@ static int write_output(const char *fn, const uint8_t *data, uint32_t len, uint3
 			uint32_t d = PRO_HEADER, l32;
 			int32_t offset;
 
-			puts("Linking professional executable header...");
+			say("Linking professional executable header...\n");
+			r->header = "pro";
 			offset = (int16_t)ld_r16(d);
 			d += 2;
 			ld_w32(d + (uint32_t)(offset - 2), decr);
@@ -358,7 +623,7 @@ static int write_output(const char *fn, const uint8_t *data, uint32_t len, uint3
 			d += 4;
 			ok = write_all(f, ld + d, l32) && write_all(f, data, len);
 		} else {
-			printf("Saving relocated image (Addr: $%08lx, Jmp: $%08lx)...\n",
+			say("Saving relocated image (Addr: $%08lx, Jmp: $%08lx)...\n",
 				(unsigned long)decr, (unsigned long)jmp);
 			ok = write_all(f, data, len);
 		}
@@ -366,13 +631,20 @@ static int write_output(const char *fn, const uint8_t *data, uint32_t len, uint3
 		ok = write_all(f, data, len);
 	}
 
+	/* the size of what was written, loader header included */
+	written = ok ? ftell(f) : -1;
 	if (fclose(f) != 0) ok = 0;
-	if (!ok) perror(fn);
-	return ok;
+	if (!ok) {
+		note_error(r, 1, "%s: %s", fn, strerror(errno));
+		return 0;
+	}
+	if (written >= 0) r->out_size = (unsigned long)written;
+	r->out_written = 1;
+	return 1;
 }
 
 /* Fill in xfdbi_Special for packers that need a password or key. */
-static int set_special(uint32_t bi)
+static int set_special(uint32_t bi, struct result *r)
 {
 	uint32_t pflags = emu_r16(bi + XFDBI_PACKERFLAGS);
 	uint32_t buf;
@@ -382,13 +654,13 @@ static int set_special(uint32_t bi)
 	if (!buf) return 0;
 	if (pflags & XFDPFF_PASSWORD) {
 		if (!opt.password) {
-			fputs("This file needs a password (use --password).\n", stderr);
+			note_error(r, 1, "This file needs a password (use --password).");
 			return 0;
 		}
 		emu_write_block(buf, opt.password, strnlen(opt.password, 99));
 	} else {
 		if (!opt.have_key) {
-			fprintf(stderr, "This file needs a %s-bit key (use --key).\n",
+			note_error(r, 1, "This file needs a %s-bit key (use --key).",
 				(pflags & XFDPFF_KEY16) ? "16" : "32");
 			return 0;
 		}
@@ -401,10 +673,11 @@ static int set_special(uint32_t bi)
 
 /* Recognise and decrunch the buffer at src/len.
  * Returns 1 = decrunched (image left in the bufferinfo), 0 = not crunched,
- * -1 = recognised but failed. */
-static int decrunch_once(uint32_t bi, uint32_t src, uint32_t len)
+ * 2 = recognised (--identify), -1 = recognised but failed. */
+static int decrunch_once(uint32_t bi, uint32_t src, uint32_t len, struct result *r)
 {
 	char name[128];
+	uint32_t pf;
 
 	for (uint32_t o = 0; o < XFDBI_SIZEOF; o += 2) emu_w16(bi + o, 0);
 	emu_w32(bi + XFDBI_SOURCEBUFFER, src);
@@ -414,23 +687,33 @@ static int decrunch_once(uint32_t bi, uint32_t src, uint32_t len)
 	if (!xfd_recog_buffer(bi)) return 0;
 
 	emu_read_string(name, sizeof(name), emu_r32(bi + XFDBI_PACKERNAME));
+	pf = emu_r16(bi + XFDBI_PACKERFLAGS);
+	if (r->nlayers < MAX_LAYERS) {
+		snprintf(r->layer[r->nlayers].packer, sizeof(r->layer[0].packer), "%s", name);
+		r->layer[r->nlayers].flags = pf;
+		r->layer[r->nlayers].size = 0;
+		r->nlayers++;
+	}
 	if (opt.identify) {
-		uint32_t pf = emu_r16(bi + XFDBI_PACKERFLAGS);
-		printf("Crunched: \"%s\" (%s)\n", name,
+		say("Crunched: \"%s\" (%s)\n", name,
 			(pf & XFDPFF_DATA) ? "data" : (pf & XFDPFF_ADDR) ? "absolute address" : "executable");
 		return 2;
 	}
-	printf("Decrunching \"%s\" file...\n", name);
+	say("Decrunching \"%s\" file...\n", name);
 	fflush(stdout);
 
-	if (!set_special(bi)) return -1;
+	if (!set_special(bi, r)) return -1;
 
 	if (!xfd_decrunch_buffer(bi)) {
-		printf("Decrunch failed: %s", xfd_error_text(emu_r16(bi + XFDBI_ERROR)));
-		if (emu_abort_text()[0]) printf(" (68k emulation: %s)", emu_abort_text());
-		putchar('\n');
+		if (emu_abort_text()[0]) {
+			note_error(r, 0, "Decrunch failed: %s (68k emulation: %s)",
+				xfd_error_text(emu_r16(bi + XFDBI_ERROR)), emu_abort_text());
+		} else {
+			note_error(r, 0, "Decrunch failed: %s", xfd_error_text(emu_r16(bi + XFDBI_ERROR)));
+		}
 		return -1;
 	}
+	if (r->nlayers <= MAX_LAYERS) r->layer[r->nlayers - 1].size = emu_r32(bi + XFDBI_TARGETBUFSAVELEN);
 	return 1;
 }
 
@@ -457,44 +740,57 @@ static int recog_linker(uint32_t li, uint32_t src, uint32_t len, char *name, siz
 /* Port of the xfdUnlink command (SOURCE DEST1 DEST2). The messages are those
  * of the original xfdUnlink 1.01; like it (and unlike the OS4 rewrite) the
  * "Unlinking" line names the linker, not the source file. */
-static int run_unlink(void)
+static int run_unlink(const char *source, struct result *r)
 {
 	size_t len;
-	uint8_t *data = read_file(opt.source, &len);
+	uint8_t *data = read_file(source, &len);
 	uint32_t src, li;
 	char name[128];
 	const char *dests[2] = {opt.dest, opt.dest2};
 
 	if (!data) {
-		perror(opt.source);
+		note_error(r, 1, "%s: %s", source, strerror(errno));
+		r->status = "error";
 		return RC_FAIL;
 	}
-	printf("Reading \"%s\"...\n", opt.source);
+	r->have_size = 1;
+	r->size = (unsigned long)len;
+	say("Reading \"%s\"...\n", source);
 	src = load_into_emu(data, len);
 	free(data);
 	li = xfd_alloc_linkerinfo();
 	if ((len && !src) || !li) {
-		fputs(len >= EMU_STACK_LOW - EMU_HEAP_LOW ? "File too large\n" : "Out of emulated memory\n", stderr);
+		note_error(r, 1, len >= EMU_STACK_LOW - EMU_HEAP_LOW ? "File too large" : "Out of emulated memory");
+		r->status = "error";
 		return RC_FAIL;
 	}
 
 	if (!len || !recog_linker(li, src, (uint32_t)len, name, sizeof(name))) {
-		puts("Not linked");
+		say("Not linked\n");
+		r->status = "not_linked";
 		return RC_OK;
 	}
-	printf("Unlinking \"%s\" files...\n", name);
+	snprintf(r->linker, sizeof(r->linker), "%s", name);
+	say("Unlinking \"%s\" files...\n", name);
 	fflush(stdout);
 
 	if (!xfd_unlink(li)) {
-		printf("Unlinking failed: %s", xfd_error_text(emu_r16(li + XFDLI_ERROR)));
-		if (emu_abort_text()[0]) printf(" (68k emulation: %s)", emu_abort_text());
-		putchar('\n');
+		if (emu_abort_text()[0]) {
+			note_error(r, 0, "Unlinking failed: %s (68k emulation: %s)",
+				xfd_error_text(emu_r16(li + XFDLI_ERROR)), emu_abort_text());
+		} else {
+			note_error(r, 0, "Unlinking failed: %s", xfd_error_text(emu_r16(li + XFDLI_ERROR)));
+		}
+		r->status = "failed";
 		return RC_ERROR;
 	}
 
+	r->have_parts = 1;
+	r->part_size[0] = emu_r32(li + XFDLI_SAVELEN1);
+	r->part_size[1] = emu_r32(li + XFDLI_SAVELEN2);
+	r->status = "unlinked";
 	if (!opt.dest) {
-		printf("Unlinked OK (%lu + %lu bytes), nothing written\n",
-			(unsigned long)emu_r32(li + XFDLI_SAVELEN1), (unsigned long)emu_r32(li + XFDLI_SAVELEN2));
+		say("Unlinked OK (%lu + %lu bytes), nothing written\n", r->part_size[0], r->part_size[1]);
 		return RC_OK;
 	}
 	for (int i = 0; i < 2; i++) {
@@ -504,102 +800,148 @@ static int run_unlink(void)
 		FILE *f;
 		int ok;
 
-		printf("Writing \"%s\"...\n", dests[i]);
-		if (!buf) return RC_FAIL;
+		say("Writing \"%s\"...\n", dests[i]);
+		if (!buf) {
+			note_error(r, 1, "Out of memory");
+			r->status = "error";
+			return RC_FAIL;
+		}
 		emu_read_block(buf, part, plen);
-		f = open_output(dests[i]);
+		f = open_output(dests[i], r);
 		ok = f && write_all(f, buf, plen);
 		if (f && fclose(f) != 0) ok = 0;
 		free(buf);
 		if (!ok) {
-			if (f) perror(dests[i]);
+			if (f) note_error(r, 1, "%s: %s", dests[i], strerror(errno));
+			r->status = "error";
 			return RC_FAIL;
 		}
+		r->part_path[i] = dests[i];
 	}
 	return RC_OK;
 }
 
-static int run(void)
+/* Recognise, decrunch (and with dest, write) one file. */
+static int run(const char *source, const char *dest, struct result *r)
 {
 	size_t len;
-	uint8_t *data = read_file(opt.source, &len);
-	uint32_t src, bi, tb, save;
+	uint8_t *data = read_file(source, &len);
+	uint32_t src, bi, tb = 0, save = 0, li, decr = 0, jmp = 0;
+	unsigned pf = 0;
 	int rc, layers = 0;
+	char name[128];
 
 	if (!data) {
-		perror(opt.source);
+		note_error(r, 1, "%s: %s", source, strerror(errno));
+		r->status = "error";
 		return RC_FAIL;
 	}
-	printf("Reading \"%s\" (%lu bytes)...\n", opt.source, (unsigned long)len);
+	r->have_size = 1;
+	r->size = (unsigned long)len;
+	say("Reading \"%s\" (%lu bytes)...\n", source, (unsigned long)len);
 	if (len == 0 || len >= EMU_STACK_LOW - EMU_HEAP_LOW) {
-		puts(len ? "File too large" : "Not crunched");
 		free(data);
-		return len ? RC_FAIL : RC_OK;
+		if (len) {
+			note_error(r, 0, "File too large");
+			r->status = "error";
+			return RC_FAIL;
+		}
+		say("Not crunched\n");
+		r->status = "not_crunched";
+		return RC_OK;
 	}
 
 	src = load_into_emu(data, len);
 	bi = xfd_alloc_bufferinfo();
 	if (!src || !bi) {
-		fputs("Out of emulated memory\n", stderr);
+		note_error(r, 1, "Out of emulated memory");
+		r->status = "error";
 		free(data);
 		return RC_FAIL;
 	}
 
 	for (;;) {
-		rc = decrunch_once(bi, src, (uint32_t)len);
+		rc = decrunch_once(bi, src, (uint32_t)len, r);
 		if (rc < 0) {
 			free(data);
+			r->status = "failed";
 			return RC_ERROR;
 		}
 		if (rc == 2) { /* --identify */
 			free(data);
+			r->status = "crunched";
 			return RC_OK;
 		}
 		if (rc == 0) break;
 		layers++;
+		/* Kept here, not read again after the loop: the next pass clears the
+		 * buffer info before it looks for another layer, so with --all-layers
+		 * the block no longer describes this result once that look fails. */
 		tb = emu_r32(bi + XFDBI_TARGETBUFFER);
 		save = emu_r32(bi + XFDBI_TARGETBUFSAVELEN);
+		pf = emu_r16(bi + XFDBI_PACKERFLAGS);
+		decr = emu_r32(bi + XFDBI_DECRADDRESS);
+		jmp = emu_r32(bi + XFDBI_JMPADDRESS);
 		/* Absolute-address images are memory dumps, not files; stop there. */
-		if (!opt.all_layers || (emu_r16(bi + XFDBI_PACKERFLAGS) & XFDPFF_ADDR)) break;
+		if (!opt.all_layers || (pf & XFDPFF_ADDR)) break;
 		/* Peel the next layer: the result becomes the new source. */
 		free(data);
 		len = save;
 		data = malloc(len ? len : 1);
-		if (!data) return RC_FAIL;
+		if (!data) {
+			note_error(r, 1, "Out of memory");
+			r->status = "error";
+			return RC_FAIL;
+		}
 		emu_read_block(data, tb, len);
 		src = tb;
 	}
 
+	li = xfd_alloc_linkerinfo();
 	if (layers == 0) {
-		puts("Not crunched");
-		if (opt.identify) {
-			uint32_t li = xfd_alloc_linkerinfo();
-			char name[128];
-			if (li && recog_linker(li, src, (uint32_t)len, name, sizeof(name))) {
-				printf("Linked: \"%s\" (split it with --unlink)\n", name);
-			}
+		say("Not crunched\n");
+		r->status = "not_crunched";
+		if (li && recog_linker(li, src, (uint32_t)len, name, sizeof(name))) {
+			snprintf(r->linker, sizeof(r->linker), "%s", name);
+			if (opt.identify) say("Linked: \"%s\" (split it with --unlink)\n", name);
 		}
-		if (opt.dest && opt.copyall) {
-			int ok = write_output(opt.dest, data, (uint32_t)len, bi);
+		if (dest && opt.copyall) {
+			int ok = write_output(dest, data, (uint32_t)len, bi, r);
 			free(data);
+			if (!ok) r->status = "error";
 			return ok ? RC_OK : RC_FAIL;
 		}
 		free(data);
 		return RC_OK;
 	}
 
-	tb = emu_r32(bi + XFDBI_TARGETBUFFER);
-	save = emu_r32(bi + XFDBI_TARGETBUFSAVELEN);
+	r->status = "decrunched";
+	if (pf & XFDPFF_ADDR) {
+		r->have_addr = 1;
+		r->load = decr;
+		r->jump = jmp;
+	}
+	/* a decrunched program can be a linked one */
+	if (li && recog_linker(li, tb, save, name, sizeof(name))) {
+		snprintf(r->linker, sizeof(r->linker), "%s", name);
+	}
 	free(data);
 	data = malloc(save ? save : 1);
-	if (!data) return RC_FAIL;
+	if (!data) {
+		note_error(r, 1, "Out of memory");
+		r->status = "error";
+		return RC_FAIL;
+	}
 	emu_read_block(data, tb, save);
 
-	if (opt.dest) {
-		rc = write_output(opt.dest, data, save, bi) ? RC_OK : RC_FAIL;
+	if (dest) {
+		rc = write_output(dest, data, save, bi, r) ? RC_OK : RC_FAIL;
+		if (rc != RC_OK) r->status = "error";
 	} else {
-		printf("Decrunched OK (%lu bytes, %d layer%s), nothing written\n", (unsigned long)save,
+		say("Decrunched OK (%lu bytes, %d layer%s), nothing written\n", (unsigned long)save,
 			layers, layers == 1 ? "" : "s");
+		r->have_output = 1;
+		r->out_size = save;
 		rc = RC_OK;
 	}
 	free(data);
@@ -610,15 +952,87 @@ static void list_slaves(void)
 {
 	char name[128];
 	int n = 0;
+	if (opt.json) {
+		json_begin("list");
+		fputs("  \"slaves\": [", stdout);
+	}
 	for (uint32_t s = xfd_first_slave(); s; s = emu_r32(s + XFDS_NEXT)) {
 		uint32_t pf = emu_r16(s + XFDS_PACKERFLAGS);
 		emu_read_string(name, sizeof(name), emu_r32(s + XFDS_PACKERNAME));
-		printf("%-4s %-8s %s\n",
-			(pf & XFDPFF_DATA) ? "data" : (pf & XFDPFF_ADDR) ? "addr" : "exe",
-			(pf & XFDPFF_EXTERN) ? "external" : "internal", name);
+		if (opt.json) {
+			fputs(n ? ",\n    {\"name\": " : "\n    {\"name\": ", stdout);
+			json_str(name, 1);
+			printf(", \"type\": \"%s\", \"source\": \"%s\"}", type_name(pf),
+				(pf & XFDPFF_EXTERN) ? "external" : "internal");
+		} else {
+			printf("%-4s %-8s %s\n",
+				(pf & XFDPFF_DATA) ? "data" : (pf & XFDPFF_ADDR) ? "addr" : "exe",
+				(pf & XFDPFF_EXTERN) ? "external" : "internal", name);
+		}
 		n++;
 	}
-	printf("%d slaves\n", n);
+	if (opt.json) printf("%s],\n  \"count\": %d,\n  \"error\": null\n}\n", n ? "\n  " : "", n);
+	else printf("%d slaves\n", n);
+}
+
+static const char *mode_name(void)
+{
+	if (opt.list) return "list";
+	if (opt.unlink) return "unlink";
+	if (opt.identify) return "identify";
+	return (opt.outdir || opt.dest) ? "decrunch" : "test";
+}
+
+/* Process every SOURCE; returns the worst exit code. */
+static int run_all(void)
+{
+	struct result *r = malloc(sizeof(*r));
+	int worst = RC_OK;
+	char *outpath = NULL;
+
+	if (!r) {
+		if (opt.json) json_fatal(mode_name(), "Out of memory");
+		else fputs("Out of memory\n", stderr);
+		return RC_FAIL;
+	}
+	if (opt.json) {
+		json_begin(mode_name());
+		fputs("  \"files\": [", stdout);
+	}
+	for (int i = 0; i < opt.nsources; i++) {
+		const char *source = opt.sources[i];
+		const char *dest = opt.dest;
+		int rc;
+
+		memset(r, 0, sizeof(*r));
+		r->path = source;
+		r->status = "error";
+		/* every file starts from the heap as it was after the slaves loaded */
+		emu_heap_rollback();
+
+		if (opt.outdir) {
+			const char *base = basename_of(source);
+			size_t dl = strlen(opt.outdir);
+			int sep = dl && (opt.outdir[dl - 1] == '/' || opt.outdir[dl - 1] == '\\');
+			free(outpath);
+			outpath = malloc(dl + strlen(base) + 2);
+			if (!outpath) {
+				note_error(r, 1, "Out of memory");
+				rc = RC_FAIL;
+				goto done;
+			}
+			sprintf(outpath, "%s%s%s", opt.outdir, sep ? "" : "/", base);
+			dest = outpath;
+		}
+		rc = opt.unlink ? run_unlink(source, r) : run(source, dest, r);
+	done:
+		if (opt.json) json_entry(r, i == 0);
+		if (rc > worst) worst = rc;
+	}
+	if (opt.json) json_end_files(opt.nsources, NULL);
+	free(outpath);
+	free(r);
+	return worst;
 }
 
 int main(int argc, char **argv)
@@ -634,13 +1048,15 @@ int main(int argc, char **argv)
 	init_link_data();
 
 	if (emu_init() != 0) {
-		fputs("Could not allocate emulated memory\n", stderr);
+		if (opt.json) json_fatal(mode_name(), "Could not allocate emulated memory");
+		else fputs("Could not allocate emulated memory\n", stderr);
 		return RC_FAIL;
 	}
 	emu_set_limits(opt.max_cycles, opt.timeout);
 	internal = xfd_init(xfd_m68k_blob, xfd_m68k_blob_len);
 	if (internal < 0) {
-		fputs("Internal slave blob is invalid\n", stderr);
+		if (opt.json) json_fatal(mode_name(), "Internal slave blob is invalid");
+		else fputs("Internal slave blob is invalid\n", stderr);
 		return RC_FAIL;
 	}
 
@@ -662,7 +1078,13 @@ int main(int argc, char **argv)
 	if (slaves && !opt.noextern) {
 		external = xfd_load_external_dir(slaves);
 		if (external < 0) {
-			fprintf(stderr, "Cannot read slave directory %s\n", slaves);
+			if (opt.json) {
+				char msg[1100];
+				snprintf(msg, sizeof(msg), "Cannot read slave directory %s", slaves);
+				json_fatal(mode_name(), msg);
+			} else {
+				fprintf(stderr, "Cannot read slave directory %s\n", slaves);
+			}
 			free(fallback);
 			return RC_FAIL;
 		}
@@ -698,7 +1120,7 @@ int main(int argc, char **argv)
 		return RC_OK;
 	}
 
-	rc = opt.unlink ? run_unlink() : run();
+	rc = run_all();
 	fflush(stdout);
 	free(fallback);
 	return rc;

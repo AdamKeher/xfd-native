@@ -28,19 +28,28 @@ It also handles packers that xfdmaster never knew:
 through slaves written for xfd-native. [XPK](#xpk) files decrunch through
 xfdmaster's own XPK slave, with xpkmaster.library's unpacking done natively.
 
-## Download (Windows)
+## Download
 
-Prebuilt Windows x64 packages are on the
-[Releases](https://github.com/AdamKeher/xfd-native/releases) page. Unzip
-`xfd-native-<version>-windows-x64.zip` and run `xfdnative.exe` from a command
-prompt. It is a single self-contained executable with no installer and no
-extra DLLs.
+Prebuilt packages are on the
+[Releases](https://github.com/AdamKeher/xfd-native/releases) page:
+
+| Package | For |
+| --- | --- |
+| `xfd-native-<version>-windows-x64.zip` | Windows x64 |
+| `xfd-native-<version>-macos-universal.tar.gz` | macOS 11 or later, Apple silicon and Intel |
+| `xfd-native-<version>-linux-x86_64.tar.gz` | Linux x86-64 (static) |
+| `xfd-native-<version>-linux-arm64.tar.gz` | Linux arm64 (static) |
+
+Unpack it and run `xfdnative` (`xfdnative.exe` on Windows) from a terminal.
+It is a single self-contained executable with no installer and no extra
+libraries. The macOS binary is not notarised; if macOS refuses to run it,
+clear the download flag with `xattr -d com.apple.quarantine xfdnative`.
 
 The 139 xfdmaster slaves, XPK, and the Shrinkler, Cranker, L-Packer and
 Imploder (hitchhikr) slaves work straight away. To add the external slaves, run
-`python scripts\fetch_slaves.py` in the unzipped folder. That needs Python 3
-and [7-Zip](https://www.7-zip.org/), and it creates `slaves\` next to
-`xfdnative.exe`, where the program finds it automatically.
+`python scripts/fetch_slaves.py` in the unpacked folder. That needs Python 3
+and [7-Zip](https://www.7-zip.org/), and it creates `slaves/` next to
+`xfdnative`, where the program finds it automatically.
 
 ## Build
 
@@ -192,11 +201,15 @@ DHUF, L2XZ, LZ40, LZMA and TLTA ("missing resource").
 
 ```
 xfdnative [options] SOURCE [DEST]
+xfdnative --output-dir DIR [options] SOURCE...
+xfdnative --identify [options] SOURCE...
 xfdnative --unlink [options] SOURCE [DEST1 DEST2]
 ```
 
 | Option | xfdDecrunch | Meaning |
 | --- | --- | --- |
+| `-o DIR`, `--output-dir DIR` | – | decrunch every SOURCE into DIR, each under its own file name |
+| `-j`, `--json` | – | print a JSON report on stdout instead of the text (see [JSON report](#json-report)) |
 | `-u`, `--unlink` | (`xfdUnlink`) | split a linked executable into its two parts (see [Unlinking](#unlinking)) |
 | `-f`, `--force` | `FORCE` | overwrite DEST |
 | `-p`, `--linkpro` | `LP` | absolute-address images (e.g. DefJam) get xfdDecrunch's "professional" loader header, which makes them runnable executables again |
@@ -206,11 +219,14 @@ xfdnative --unlink [options] SOURCE [DEST1 DEST2]
 | `-a`, `--all-layers` | – | keep going while the result is crunched again |
 | `-x DIR`, `--slaves DIR` | – | load external slaves from DIR |
 | `--password TEXT`, `--key N` | – | for protected files (xfdDecrunch prompts instead) |
-| `-i`, `--identify` | – | only name the packer (and the linker, if any); change nothing |
+| `-i`, `--identify` | – | only name the packer (and the linker, if any); change nothing. Takes several SOURCE files |
 | `-l`, `--list` | – | list all slaves |
+| `--max-cycles N`, `--timeout SECS` | – | the 68k cycle and wall-clock budget for each file |
 | `-t`, `--trace` | – | log emulator/library calls to stderr |
 
 Without DEST the file is recognised and test-decrunched, and nothing is written.
+`--identify` and `--output-dir` take any number of SOURCE files and start the
+slaves once for all of them, which is much faster than one run per file.
 
 The output mirrors xfdDecrunch:
 
@@ -225,7 +241,61 @@ Linking professional executable header...
 Exit codes: `0` done (or nothing to do: not crunched, not linked), `10`
 recognised but decrunching or unlinking failed, `20` usage or I/O error. (The
 original xfdDecrunch exits with 0 even when decrunching fails. xfd-native
-reports 10.)
+reports 10.) With several SOURCE files the exit code is the worst of them.
+
+### JSON report
+
+`--json` replaces the text with one JSON document on stdout, for programs
+that run xfd-native. Nothing else is written to stdout, and errors that the
+text mode prints to stderr go into the report instead.
+
+```
+$ xfdnative --json --identify demo intro.data readme
+{
+  "program": "xfdnative",
+  "version": "0.5.0",
+  "schema": 1,
+  "mode": "identify",
+  "files": [
+    {"path": "demo", "size": 146752, "status": "crunched", "packer": "DefJam Cruncher 3.2", "type": "address", "protection": null, "layers": [{"packer": "DefJam Cruncher 3.2", "type": "address", "protection": null, "size": null}], "linker": null, "output": null, "address": null, "error": null},
+    {"path": "intro.data", "size": 576, "status": "crunched", "packer": "Cranker Data", "type": "data", "protection": null, "layers": [{"packer": "Cranker Data", "type": "data", "protection": null, "size": null}], "linker": null, "output": null, "address": null, "error": null},
+    {"path": "readme", "size": 1740, "status": "not_crunched", "packer": null, "type": null, "protection": null, "layers": [], "linker": null, "output": null, "address": null, "error": null}
+  ],
+  "error": null
+}
+```
+
+- `schema` is the layout's version. It goes up only when a field changes
+  meaning or goes away; new fields can appear without it changing, so a
+  reader should ignore fields it does not know.
+- `mode` is `identify`, `test` (no DEST), `decrunch` (DEST or `--output-dir`),
+  `unlink` or `list`.
+- `files` has one entry per SOURCE, in order. Every entry has the same
+  fields, `null` or `[]` when they do not apply.
+- `status`: `crunched` (identify), `decrunched`, `not_crunched`, `failed`
+  (recognised but decrunching failed, see `error`), or `error` (the file
+  could not be read or written). For `--unlink`: `unlinked`, `not_linked`,
+  `failed` or `error`.
+- `packer`, `type` and `protection` describe the outermost packer. `type` is
+  `executable`, `data` or `address` (an absolute-address image), and
+  `protection` is `password`, `key16`, `key32` or `null`.
+- `layers` lists every packer that was peeled, outermost first, with the
+  size of the data it produced (`null` for identify, which decrunches
+  nothing). It has more than one entry only with `--all-layers`.
+- `linker` names the linker of a file that is not crunched, or of the
+  decrunched result.
+- `output`: the decrunched data's `size` and, when it was written, its
+  `path`. `header` is `pro` or `simple` when a loader header was added
+  (`-p`/`-s`). `size` is then the size of the file written.
+- `address`: `load` and `jump` addresses of an absolute-address image.
+- `--unlink` entries have `linker` and `parts` (two entries of `size` and
+  `path`, the path `null` when nothing was written) instead of the packer
+  fields.
+- `--list` gives `slaves` (`name`, `type`, `source`: `internal` or
+  `external`) and `count` instead of `files`.
+- The top-level `error` is set when nothing could be processed (an
+  unreadable slave directory, for example). Strings are UTF-8; Amiga text
+  (packer and linker names) is converted from ISO-8859-1.
 
 ## Unlinking
 

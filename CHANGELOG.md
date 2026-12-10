@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0 (2026-12-09)
+
+- **JSON report.** `-j`/`--json` prints one JSON document on stdout instead
+  of the text, for every mode: identify, test, decrunch, unlink and list. It
+  has a `schema` number (1) that goes up only when a field changes meaning
+  or goes away. Errors go into the report, not to stderr. See "JSON report"
+  in the README.
+- **Several files in one run.** `--identify` takes any number of SOURCE
+  files, and the new `-o`/`--output-dir DIR` decrunches any number of them
+  into DIR under their own names. The slaves start once for the whole run,
+  and each file starts from a fresh heap. With several files the exit code
+  is the worst of them. (`--identify SOURCE DEST` used to ignore DEST; DEST
+  is now identified too.)
+- The JSON report also names the linker of a decrunched result, and gives
+  the size of every layer peeled with `--all-layers`.
+- **macOS and Linux packages.** Releases now include a macOS universal
+  binary and static Linux x86-64 and arm64 binaries next to the Windows
+  package, with a `SHA256SUMS` file.
+- Fixed: `-a`/`--all-layers` wrote an empty DEST. The look for a further
+  layer cleared the buffer info the result was then read from.
+
 ## 0.4.0 (2026-11-21)
 
 - **XPK.** XPK files (`XPKF`) decrunch through xfdmaster's own XPK slaves,
